@@ -1,0 +1,10 @@
+{
+  "id": "storebrand",
+  "implementation": "explore",
+  "startUrl": "https://bank.storebrand.no/",
+  "allowlist": [
+    "bank.storebrand.no", "www.storebrand.no", "id.storebrand.no", "api.storebrand.no", "assets.storebrand.no",
+    "api-proxy-neos.sdc.eu", "cdn.sanity.io"
+  ],
+  "accounts": []
+}

@@ -1,0 +1,11 @@
+# BankID hosts, shared by all banks: added to the proxy allowlist on every
+# worker start. Format: see worker/src/proxy/allowlist.ts. From the first
+# Storebrand spike (BankID with app confirmation, then password).
+auth.bankid.no
+login.bankid.no
+app.bankid.no
+csfe.bankid.no
+csc-gw.esign-stoe.cloud
+csc.esign.bankid.no
+idp.esign-stoe.cloud
+bankidp.evry.com

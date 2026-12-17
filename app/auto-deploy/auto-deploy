@@ -1,0 +1,237 @@
+#!/usr/bin/env bash
+# Personal Dashboard auto-deploy, on the server. Run every 2 minutes by
+# pd-auto-deploy@<user>.timer (see README.md here). When origin/main changed
+# app/: fast-forward the deploy clone, ./check.sh (lint, unit + smoke tests),
+# snapshot the running copy, rsync app/ to /opt/personal-dashboard/app,
+# server-up.sh (docker compose up -d --build), health check. A failure before
+# the switch changes nothing; after it, the snapshot is put back and started.
+# A failed app/ tree is not tried again until app/ changes (TODO commits from
+# the app must not re-trigger it). Same steps as ../deploy.sh, without the
+# laptop: git over the app's deploy key, docker and secrets are local.
+#
+# The host needs only git, docker (with compose), flock and coreutils:
+# check.sh (php, node, jq, curl), rsync and the health check's curl run in
+# the tools image (tools/Dockerfile, built from the commit being deployed),
+# as this user, on the host network, with the docker socket (the smoke tests
+# start containers) and the deploy dir and app dir at their host paths (so
+# paths handed to the host's docker resolve). Test temp dirs go to deploy/tmp.
+#
+# Refuses (and logs once) when the deploy clone is not what it should be:
+# wrong origin, not on main, uncommitted or untracked files, HEAD not the
+# last deployed commit, or origin/main not a fast-forward of it.
+#
+# Wrapped in main() and ending in `exit`: the fast-forward rewrites this very
+# file, so bash must not read on past the function.
+set -uo pipefail
+
+base=${PD_BASE:-/opt/personal-dashboard}
+state=$base/deploy
+repo=$state/repo
+log=$base/logs/auto-deploy.log
+health_url=${PD_HEALTH_URL:-http://127.0.0.1:8181/}
+expected_origin=${PD_REPO_URL:-git@github.com:YOUR-USER/personal-dashboard.git}
+# What deploy.sh leaves out of the rsync: test runs and local bank dev data.
+rsync_excludes=(--exclude 'tests/.run/' --exclude 'bank/.dev/')
+tools_image=pd-auto-deploy-tools
+docker_sock=${PD_DOCKER_SOCK:-/var/run/docker.sock}
+
+# Runs a command in the tools image (see the top). -w is the current dir.
+in_tools() { # <command...>
+    local args=(--rm --network host --user "$(id -u):$(id -g)" -e HOME=/tmp -e TMPDIR="$state/tmp"
+        -v "$state:$state" -v "$base/app:$base/app" -w "$PWD")
+    if [ -S "$docker_sock" ]; then
+        args+=(-v "$docker_sock:/var/run/docker.sock" --group-add "$(stat -c %g "$docker_sock")")
+    fi
+    docker run "${args[@]}" "$tools_image" "$@"
+}
+
+note() { # <from> <to> <ok|FAILED|REFUSED> <what>
+    # Also to stdout, so the journal has it.
+    printf 'auto-deploy: %s %s..%s %s %s\n' "$(date -Is)" "${1:0:7}" "${2:0:7}" "$3" "$4" | tee -a "$log"
+}
+
+# Refusals repeat every run: log a reason only when it differs from the last.
+refuse() { # <reason>
+    if [ "$(cat "$state/refused" 2>/dev/null)" != "$1" ]; then
+        printf '%s\n' "$1" > "$state/refused"
+        note "${head:-?}" "${head:-?}" REFUSED "$1"
+    fi
+    exit 1
+}
+
+# Long output (checks, compose) goes to the log under a header, not the journal.
+run_logged() { # <title> <command...>
+    printf -- '--- %s %s\n' "$(date -Is)" "$1" >> "$log"
+    shift
+    "$@" >> "$log" 2>&1
+}
+
+# The app shell answers / with the build id of the deployed commit (src/BUILD),
+# both containers run, and the API answers (401 without a device). ~60 s.
+# curl runs in the tools image on the host network, straight to the host
+# port (not through your public host name or any proxy: --noproxy, in case the
+# docker client config injects proxy variables). On failure the last reason
+# (URL, HTTP status, a snippet of the answer) is in $health_why and the log.
+health_why=
+snippet() { tr -s '[:space:]' ' ' <<< "$1" | cut -c1-200 | sed 's/ *$//'; }
+healthy() { # <build id>
+    local _ out code page api c tries=${PD_HEALTH_TRIES:-30}
+    for _ in $(seq 1 "$tries"); do
+        sleep "${PD_HEALTH_SLEEP:-2}"
+        health_why=
+        for c in personal-dashboard-container personal-dashboard-checker; do
+            [ "$(docker inspect -f '{{.State.Running}}' "$c" 2>/dev/null)" = true ] || health_why="$health_why$c not running; "
+        done
+        [ -z "$health_why" ] || continue
+        # Whole page into a variable, then grep: `curl | grep -q` under
+        # pipefail failed every time (grep stops early in the ~160 KB page,
+        # curl gets SIGPIPE).
+        out=$(in_tools curl -sS --noproxy '*' --max-time 5 -w '\n%{http_code}' "$health_url" 2>&1)
+        code=${out##*$'\n'}
+        page=${out%$'\n'*}
+        if [ "$code" != 200 ]; then
+            health_why="$health_url -> HTTP $code: $(snippet "$page")"
+            continue
+        fi
+        if ! grep -qF -- "$1" <<< "$page"; then
+            health_why="$health_url -> HTTP 200 but not build $1 (page has: $(grep -o "PD_BUILD = '[^']*'" <<< "$page" | head -1)): $(snippet "$page")"
+            continue
+        fi
+        api=$(in_tools curl -sS --noproxy '*' --max-time 5 -o /dev/null -w '%{http_code}' "${health_url%/}/api/todo" 2>&1)
+        if [ "$api" != 401 ]; then
+            health_why="${health_url%/}/api/todo -> HTTP $(snippet "$api"), expected 401"
+            continue
+        fi
+        return 0
+    done
+    printf -- '--- %s health check failed after %s tries: %s\n' "$(date -Is)" "$tries" "$health_why" >> "$log"
+    return 1
+}
+
+main() {
+    mkdir -p "$state" "$base/logs"
+    # Keep the log bounded: one old copy.
+    if [ -f "$log" ] && [ "$(stat -c %s "$log")" -gt 5000000 ]; then mv -f "$log" "$log.1"; fi
+    exec 9>"$state/lock"
+    flock -n 9 || exit 0 # a deploy (or deploy.sh's check) is running
+
+    local cmd
+    for cmd in git docker; do
+        command -v "$cmd" > /dev/null || refuse "$cmd not installed (the rest runs in docker)"
+    done
+    docker compose version > /dev/null 2>&1 || refuse "docker compose not available (install the compose plugin)"
+    [ -d "$repo/.git" ] || refuse "no deploy clone at $repo: run app/auto-deploy/install.sh"
+    cd "$repo" || exit 1
+
+    head=$(git rev-parse HEAD)
+    [ "$(git remote get-url origin)" = "$expected_origin" ] || refuse "origin is $(git remote get-url origin), expected $expected_origin"
+    [ "$(git symbolic-ref -q --short HEAD)" = main ] || refuse "deploy clone is not on branch main"
+    [ -z "$(git status --porcelain)" ] || refuse "deploy clone has uncommitted or untracked files: $(git status --porcelain | head -3 | tr '\n' ' ')"
+    local last_good
+    last_good=$(cat "$state/last-good" 2>/dev/null)
+    if [ -n "$last_good" ] && [ "$head" != "$last_good" ]; then
+        refuse "deploy clone HEAD ${head:0:7} is not the last deployed commit ${last_good:0:7}"
+    fi
+
+    git fetch -q origin main || exit 0 # GitHub away: try next time
+    local to
+    to=$(git rev-parse origin/main)
+    git merge-base --is-ancestor HEAD "$to" || refuse "origin/main ${to:0:7} is not a fast-forward of ${head:0:7} (history rewritten?)"
+    rm -f "$state/refused"
+
+    # Nothing in app/ or healthcheck/ changed: move the clone along (no deploy),
+    # so HEAD keeps up with main. With no last-good yet (first run after
+    # install), deploy. healthcheck/ counts because check.sh runs its tests and
+    # tests/healthcheck-test.php reads it (a healthcheck change can break them).
+    if [ -n "$last_good" ] && git diff --quiet HEAD "$to" -- app healthcheck; then
+        if [ "$head" != "$to" ]; then
+            git merge -q --ff-only "$to" && echo "$to" > "$state/last-good"
+        fi
+        exit 0
+    fi
+
+    local tree from=$head
+    tree=$(git rev-parse "$to:app")$(git rev-parse -q --verify "$to:healthcheck" 2>/dev/null | sed 's/^/+/')
+    if [ "$(cat "$state/failed-tree" 2>/dev/null)" = "$tree" ]; then
+        exit 0 # this app/ (+ healthcheck/) tree already failed once; wait for a change
+    fi
+    fail() { echo "$tree" > "$state/failed-tree"; }
+
+    git merge -q --ff-only "$to" || { note "$from" "$to" FAILED "fast-forward"; exit 1; }
+    note "$from" "$to" ok "start (log: $log)"
+
+    # 1. Checks, in the clone, in the tools image of this commit. Nothing has
+    # changed on the server yet.
+    if ! run_logged "tools image $to" docker build -q -t "$tools_image" app/auto-deploy/tools; then
+        git reset -q --hard "$from"
+        fail
+        note "$from" "$to" FAILED "tools image build (nothing deployed; output in $log)"
+        exit 1
+    fi
+    mkdir -p "$base/app"
+    rm -rf "$state/tmp" && mkdir -p "$state/tmp"
+    local checks_ok=1
+    (cd app && run_logged "check.sh $to" in_tools ./check.sh) || checks_ok=0
+    rm -rf "$state/tmp"
+    if [ "$checks_ok" = 0 ]; then
+        git reset -q --hard "$from"
+        fail
+        note "$from" "$to" FAILED "check.sh (nothing deployed; output in $log)"
+        exit 1
+    fi
+    # Test runs must not leave files behind (the clone must stay clean).
+    if [ -n "$(git status --porcelain)" ]; then
+        note "$from" "$to" FAILED "check.sh left files in the clone: $(git status --porcelain | head -3 | tr '\n' ' ')"
+        git clean -fdq -- app && git checkout -q -- app
+        git reset -q --hard "$from"
+        fail
+        exit 1
+    fi
+
+    local build
+    build=$(app/build-id.sh) || { note "$from" "$to" FAILED "build-id.sh"; git reset -q --hard "$from"; exit 1; }
+    printf '%s' "$build" > app/src/BUILD
+
+    # 2. Snapshot what runs now, then switch.
+    if ! run_logged "snapshot" in_tools rsync -a --delete "$base/app/" "$state/prev-app/"; then
+        git reset -q --hard "$from"
+        note "$from" "$to" FAILED "snapshot of $base/app (nothing deployed)"
+        exit 1
+    fi
+    local why
+    if ! run_logged "rsync $to" in_tools rsync -a --delete "${rsync_excludes[@]}" "$repo/app/" "$base/app/"; then
+        why="rsync to $base/app"
+    elif ! run_logged "server-up $to" bash "$base/app/server-up.sh"; then
+        why="server-up.sh"
+    elif ! healthy "$build"; then
+        why="health check: $health_why"
+    else
+        echo "$to" > "$state/last-good"
+        rm -f "$state/failed-tree"
+        note "$from" "$to" ok "deployed $build"
+        exit 0
+    fi
+
+    # 3. Roll back to the snapshot.
+    note "$from" "$to" FAILED "$why; rolling back (output in $log)"
+    fail
+    git reset -q --hard "$from"
+    local prev_build
+    prev_build=$(cat "$state/prev-app/src/BUILD" 2>/dev/null)
+    if ! run_logged "rollback rsync" in_tools rsync -a --delete "$state/prev-app/" "$base/app/"; then
+        why="rsync"
+    elif ! run_logged "rollback server-up" bash "$base/app/server-up.sh"; then
+        why="server-up.sh"
+    elif ! healthy "${prev_build:-<!}"; then
+        why="health check: $health_why"
+    else
+        note "$to" "$from" ok "rolled back to ${prev_build:-previous copy}"
+        exit 1
+    fi
+    note "$to" "$from" FAILED "rollback ($why): Personal Dashboard may be down; see $log, then ./app/deploy.sh from the laptop"
+    exit 1
+}
+
+main "$@"
+# shellcheck disable=SC2317 # reached: see the top
+exit

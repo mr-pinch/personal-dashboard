@@ -1,0 +1,84 @@
+# Production on the server. Server layout:
+#   /opt/personal-dashboard/app      this folder (rsynced by deploy.sh)
+#   /opt/personal-dashboard/data     devices/, and repo/ = the clone TODO.md is
+#                                 edited, committed and pushed in
+#   /opt/personal-dashboard/secrets  deploy_key (GitHub write deploy key), known_hosts,
+#                                 bank/ (worker-secret, fnr-<connection>: the
+#                                 app sees only deploy_key, known_hosts and
+#                                 bank/worker-secret)
+#   /opt/personal-dashboard/logs, run  (not used yet)
+services:
+  personal-dashboard:
+    build: ./src
+    container_name: personal-dashboard-container
+    ports:
+      - "8181:80"
+    volumes:
+      - ./src:/app
+      - ../data:/data
+      - ./bank/DEPENDENCIES.json:/bank-deps.json:ro
+      # Only the secrets PHP needs, file by file, read-only: the
+      # git deploy key and known_hosts (GIT_SSH_COMMAND below) and the
+      # bank-worker secret. Never all of ../secrets: secrets/bank/fnr-* is
+      # for the bank worker only. create_host_path: false, so a missing file
+      # fails the start instead of Docker making a root-owned directory there.
+      - type: bind
+        source: ../secrets/deploy_key
+        target: /secrets/deploy_key
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ../secrets/known_hosts
+        target: /secrets/known_hosts
+        read_only: true
+        bind:
+          create_host_path: false
+      # Shared secret for bank-worker (setup-server.sh makes it).
+      - type: bind
+        source: ../secrets/bank/worker-secret
+        target: /secrets/bank-worker-secret
+        read_only: true
+        bind:
+          create_host_path: false
+      # ssh refuses to run as a uid without a passwd entry ("No user exists
+      # for uid"), and the container runs as the host user.
+      - /etc/passwd:/etc/passwd:ro
+      - /etc/group:/etc/group:ro
+    environment:
+      PHP_CLI_SERVER_WORKERS: "4"
+      PD_REPO_DIR: /data/repo
+      PD_BRANCH: main
+      PD_PUBLIC_URL: ${PD_PUBLIC_URL:-https://personal-dashboard.example.com}
+      HOME: /tmp
+      GIT_SSH_COMMAND: "ssh -i /secrets/deploy_key -o UserKnownHostsFile=/secrets/known_hosts -o StrictHostKeyChecking=yes"
+      GIT_AUTHOR_NAME: "Personal Dashboard"
+      GIT_AUTHOR_EMAIL: "${PD_GIT_EMAIL:-personal-dashboard@example.com}"
+      GIT_COMMITTER_NAME: "Personal Dashboard"
+      GIT_COMMITTER_EMAIL: "${PD_GIT_EMAIL:-personal-dashboard@example.com}"
+      PD_BANK_WORKER_URL: http://bank-worker-ctl:8080
+    networks:
+      - default
+      # Internal network shared with the bank compose project (bank/), made
+      # by setup-server.sh / deploy.sh: the app talks to bank-worker on it.
+      - pd-bank-ctl
+    restart: unless-stopped
+    user: "${CURRENT_UID:?}:${CURRENT_GID:?}"
+
+  # Checks every service every 5 minutes (src/bin/checker.php); writes /data/status.
+  personal-dashboard-checker:
+    build: ./src
+    container_name: personal-dashboard-checker
+    command: ["php", "/app/bin/checker.php"]
+    volumes:
+      - ./src:/app
+      - ../data:/data
+      - ./bank/DEPENDENCIES.json:/bank-deps.json:ro
+    environment:
+      HOME: /tmp
+    restart: unless-stopped
+    user: "${CURRENT_UID:?}:${CURRENT_GID:?}"
+
+networks:
+  pd-bank-ctl:
+    external: true

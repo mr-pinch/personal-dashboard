@@ -1,0 +1,10 @@
+{
+  "id": "flekkefjord",
+  "implementation": "explore",
+  "startUrl": "https://flekkefjordsparebank.no/",
+  "allowlist": [
+    "flekkefjordsparebank.no",
+    "www.flekkefjordsparebank.no"
+  ],
+  "accounts": []
+}

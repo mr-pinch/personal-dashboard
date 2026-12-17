@@ -1,0 +1,42 @@
+# TEST ONLY override for app/bank/docker-compose.yml (used by e2e-test.sh):
+#
+#   docker compose -f docker-compose.yml -f test/docker-compose.test.yml ...
+#
+# Relative paths resolve against app/bank/ (the first file's directory).
+#
+# Adds the fake bank (test/fakebank/server.ts, plain HTTP on :80) on the
+# project's default network, the one bank-proxy reaches out on, as
+# fakebank.test. It resolves to a Docker private IP, which bank-proxy
+# refuses, so bank-proxy gets PD_PROXY_PRIVATE_OK_HOSTS=fakebank.test here
+# and only here (never in docker-compose.yml; isolation-test.sh checks that).
+#
+# PD_BANK_FAKEBANK_BANKID_EACH on bank-worker (here only): the fake bank connection
+# fakebank2 signs each manual payment with its own fake BankID (feature
+# bankIdPerPayment), so the e2e test covers a payManual job started over MCP.
+services:
+  bank-proxy:
+    environment:
+      PD_PROXY_PRIVATE_OK_HOSTS: fakebank.test
+
+  bank-worker:
+    environment:
+      PD_BANK_FAKEBANK_BANKID_EACH: fakebank2
+
+  fakebank:
+    build: ./worker
+    command: ["node", "/fakebank/server.ts"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    user: "${CURRENT_UID:?}:${CURRENT_GID:?}"
+    # Lets the non-root process bind :80 (Docker's default, made explicit).
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "0"
+    tmpfs:
+      - /tmp:size=16m
+    volumes:
+      - ./test/fakebank:/fakebank:ro
+    networks:
+      default:
+        aliases: [fakebank.test]

@@ -1,0 +1,39 @@
+# Production override: runs the fake bank (test/fakebank/server.ts, made-up
+# data) next to the real stack, for trying Bank over MCP without a real bank.
+# Only via `deploy-bank.sh --fake`; never on by default.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.fake.yml ...
+#
+# Same service as test/docker-compose.test.yml, with no published ports (it
+# is only on the project's default network, so the LAN cannot reach it; the
+# server itself can reach its bridge IP), and a BankID wait that approves itself after 5 seconds. bank-proxy may
+# reach it as fakebank.test (the private-host exception is here and in the
+# test override, never in docker-compose.yml).
+services:
+  bank-proxy:
+    environment:
+      PD_PROXY_PRIVATE_OK_HOSTS: fakebank.test
+
+  fakebank:
+    build: ./worker
+    command: ["node", "/fakebank/server.ts"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    user: "${CURRENT_UID:?}:${CURRENT_GID:?}"
+    mem_limit: 128m
+    pids_limit: 64
+    restart: unless-stopped
+    environment:
+      FAKEBANK_AUTO_APPROVE_SECONDS: "5"
+    # Lets the non-root process bind :80 (Docker's default, made explicit).
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "0"
+    tmpfs:
+      - /tmp:size=16m
+    volumes:
+      - ./test/fakebank:/fakebank:ro
+    networks:
+      default:
+        aliases: [fakebank.test]

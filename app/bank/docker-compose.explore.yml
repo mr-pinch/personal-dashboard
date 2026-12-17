@@ -1,0 +1,10 @@
+# Laptop only, added by `dev-up.sh --explore`: lets bank-worker run explore
+# connections (a real bank, logged in to by hand in noVNC). Never in
+# docker-compose.yml or deploy-bank.sh.
+# PD_BANK_EXPLORE_ALLOW_HTTP_FOR_TESTS is passed through for
+# test/explore-dev-test.sh only (an http startUrl to the fake bank).
+services:
+  bank-worker:
+    environment:
+      PD_BANK_EXPLORE: "1"
+      PD_BANK_EXPLORE_ALLOW_HTTP_FOR_TESTS: ${PD_BANK_EXPLORE_ALLOW_HTTP_FOR_TESTS:-}

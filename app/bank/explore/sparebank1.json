@@ -1,0 +1,9 @@
+{
+  "id": "sparebank1",
+  "implementation": "explore",
+  "startUrl": "https://www.sparebank1.no/nb/sor-norge/privat.html",
+  "allowlist": [
+    "www.sparebank1.no"
+  ],
+  "accounts": []
+}

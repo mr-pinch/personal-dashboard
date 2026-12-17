@@ -1,0 +1,18 @@
+# Personal Dashboard auto deploy from origin/main (README.md next to ../auto-deploy).
+# Instance = the user that owns /opt/personal-dashboard and runs docker,
+# e.g. pd-auto-deploy@youruser.service.
+[Unit]
+Description=Personal Dashboard auto deploy from origin/main (as %i)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=%i
+WorkingDirectory=/opt/personal-dashboard/deploy/repo
+# PD_REPO_URL (written by setup-server.sh).
+EnvironmentFile=-/opt/personal-dashboard/config.env
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=/opt/personal-dashboard/deploy/repo/app/auto-deploy/auto-deploy
+# check.sh builds images and runs the smoke tests; give it time.
+TimeoutStartSec=30min

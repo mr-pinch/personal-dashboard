@@ -1,0 +1,137 @@
+# Bank compose project: its own project, so a normal app deploy never
+# recreates Chrome or the worker mid-session.
+#
+#   bank-chrome  Chromium headful in Xvfb, one process + profile per
+#                connection in config.json, DevTools on 9300+i, noVNC 6080.
+#   bank-proxy   Egress proxy with domain allowlist on :3128. The only one
+#                with a way out (the project's default network).
+#   bank-worker  Node + playwright-core, talks CDP to bank-chrome, HTTP API
+#                on 8080 for the PHP app.
+#
+# Networks (all internal, no route out):
+#   pd-bank-ctl      PHP app <-> bank-worker
+#   pd-bank-browser  bank-worker <-> bank-chrome (DevTools and noVNC have no
+#                    auth, so only the worker may reach them)
+#   pd-bank-egress   bank-chrome <-> bank-proxy (chrome binds DevTools and
+#                    noVNC to its pd-bank-browser IP only, see start.sh)
+#
+# The networks are created outside compose (setup-server.sh, deploy.sh, the
+# tests) with `docker network create --internal`, so both compose projects
+# can share them. Host paths default to the server layout under
+# /opt/personal-dashboard; the PD_BANK_* variables let tests and the laptop
+# point them elsewhere. Needs CURRENT_UID/CURRENT_GID.
+name: pd-bank
+
+x-hardening: &hardening
+  read_only: true
+  cap_drop: [ALL]
+  user: "${CURRENT_UID:?}:${CURRENT_GID:?}"
+  restart: unless-stopped
+
+services:
+  bank-chrome:
+    <<: *hardening
+    build: ./chrome
+    security_opt:
+      - no-new-privileges:true
+      # Chrome's own seccomp profile: allows the namespace syscalls its
+      # sandbox needs, so the sandbox stays on without SYS_ADMIN.
+      - seccomp=./chrome/chrome-seccomp.json
+    shm_size: 1gb
+    mem_limit: 4g   # one Chromium per connection (three banks)
+    pids_limit: 1024
+    tmpfs:
+      - /tmp:size=512m
+    volumes:
+      - ${PD_BANK_PROFILES:-../../bank-profiles}:/profiles
+      # Shared with bank-worker at the same path: Chrome saves downloads
+      # (eFaktura PDFs) here, the worker reads them (browser.ts).
+      - downloads:/downloads
+      # A file bind: create_host_path: false, so a missing config.json fails
+      # the start instead of Docker making a root-owned directory there
+      # (EISDIR crash loop). deploy-bank.sh checks it first.
+      - type: bind
+        source: ${PD_BANK_DATA:-../../data/bank}/config.json
+        target: /config/config.json
+        read_only: true
+        bind:
+          create_host_path: false
+    # No published ports. Docker does not publish ports of a container that
+    # is only on internal networks (a "127.0.0.1:6080:6080" mapping is
+    # silently ignored), so noVNC (6080) is reached from the host at the
+    # container's IP on pd-bank-browser, which the ssh tunnel targets.
+    networks:
+      browser:
+        # Exists on this network only: start.sh resolves it to find its own
+        # IP here.
+        aliases: [bank-chrome-browser]
+      egress: {}
+
+  bank-proxy:
+    <<: *hardening
+    build: ./worker
+    command: ["node", "src/proxy/main.ts"]
+    mem_limit: 256m
+    pids_limit: 128
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=16m
+    volumes:
+      - allowlist:/run/allowlist:ro
+      - ${PD_BANK_DATA:-../../data/bank}/traffic:/traffic
+    networks:
+      - egress
+      - default
+
+  bank-worker:
+    <<: *hardening
+    build: ./worker
+    mem_limit: 512m
+    pids_limit: 256
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=64m
+    environment:
+      HOME: /tmp
+    volumes:
+      - allowlist:/run/allowlist
+      - downloads:/downloads
+      # config.json is read from /bank-data/config.json.
+      - ${PD_BANK_DATA:-../../data/bank}:/bank-data
+      - ${PD_BANK_SECRETS:-../../secrets/bank}:/secrets:ro
+      - ./allowlist:/allowlist:ro
+    networks:
+      ctl:
+        # Exists on this network only: main.ts resolves it and binds the API
+        # to that address, so the API is not on pd-bank-browser.
+        aliases: [bank-worker-ctl]
+      browser: {}
+
+volumes:
+  # Written by the worker (union of the connections' allowlists), read by the
+  # proxy. tmpfs: rebuilt on every worker start.
+  allowlist:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,uid=${CURRENT_UID:?},gid=${CURRENT_GID:?},mode=0755"
+  # Downloads (eFaktura PDFs) between bank-chrome and bank-worker; each file
+  # is deleted once read. tmpfs: gone on restart.
+  downloads:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=64m,uid=${CURRENT_UID:?},gid=${CURRENT_GID:?},mode=0700,noexec,nosuid,nodev"
+
+networks:
+  ctl:
+    name: ${PD_BANK_CTL_NET:-pd-bank-ctl}
+    external: true
+  browser:
+    name: ${PD_BANK_BROWSER_NET:-pd-bank-browser}
+    external: true
+  egress:
+    name: ${PD_BANK_EGRESS_NET:-pd-bank-egress}
+    external: true

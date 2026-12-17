@@ -1,0 +1,13 @@
+# eFaktura invoice sites ("eFaktura hotels"), shared by all banks: added to
+# the proxy allowlist on every worker start. Hotels are per invoice sender,
+# not per bank. Format: see worker/src/proxy/allowlist.ts.
+efaktura.mastercard.no
+e-faktura1.stralfors.net
+fair24.no
+edi.hatteland.com
+einvoicepublicapi.compello.com
+invoices.addoro.com
+edok.ec.evry.com
+cps.trust.telia.com
+einvoicepublic.compello.com
+mk.ec.evry.com

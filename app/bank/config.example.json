@@ -1,0 +1,15 @@
+{
+  "debug": false,
+  "connections": [
+    {
+      "id": "examplebank",
+      "implementation": "fakebank",
+      "maxSessionMinutes": 240,
+      "keepaliveSeconds": 240,
+      "accounts": [
+        { "number": "1234.56.78901", "name": "Brukskonto", "subject": "privat", "paysEfaktura": true },
+        { "number": "1234.56.78902", "name": "Drift", "subject": "firma" }
+      ]
+    }
+  ]
+}
